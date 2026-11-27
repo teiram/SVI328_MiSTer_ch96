@@ -43,7 +43,7 @@
 
 module emu
 (
-	`include "sys/emu_ports.vh"
+	`include "template/sys/emu_ports.vh"
 );
 
 
@@ -52,7 +52,13 @@ assign USER_OUT = '1;
 assign {UART_RTS, UART_TXD, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 assign {DDRAM_CLK, DDRAM_BURSTCNT, DDRAM_ADDR, DDRAM_DIN, DDRAM_BE, DDRAM_RD, DDRAM_WE} = 0;
- 
+
+// SDRAM pins are unused on Ch96; PSRAM replaces SDRAM in this build.
+assign SDRAM_DQ = 'z;
+assign SDRAM_A  = '0;
+assign SDRAM_BA = '0;
+assign {SDRAM_CLK, SDRAM_CKE, SDRAM_nCS, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nWE, SDRAM_DQML, SDRAM_DQMH} = '0;
+
 assign LED_POWER  = 0;
 assign BUTTONS    = 0;
 assign VGA_SCALER = 0;
@@ -144,14 +150,31 @@ parameter CONF_STR = {
 /////////////////  CLOCKS  ////////////////////////
 
 wire clk_sys;
+wire clk_ram;       // PSRAM SCLK / controller clock
+wire clk_cap;       // DPS phase-stepped capture clock
 wire pll_locked;
+
+// Calibration drives the PLL dynamic phase-shift ports.  cal_ready is the
+// bridge's synchronised copy of cal_done in the clk_sys domain.
+wire        br_phase_en, br_updn, br_phase_done;
+wire  [4:0] br_cntsel;
+wire        cal_done, cal_fail, cal_busy;
+wire  [63:0] cal_status;
+wire        cal_ready;
 
 pll pll
 (
 	.refclk(CLK_50M),
 	.rst(0),
 	.outclk_0(clk_sys),
-	.locked(pll_locked)
+	.outclk_1(clk_ram),
+	.outclk_2(clk_cap),
+	.locked(pll_locked),
+	.phase_en(br_phase_en),
+	.scanclk(CLK_50M),
+	.updn(br_updn),
+	.cntsel(br_cntsel),
+	.phase_done(br_phase_done)
 );
 
 reg ce_10m7 = 0;
@@ -202,7 +225,20 @@ wire        ioctl_download;
 wire  [7:0] ioctl_index;
 wire        ioctl_wr;
 wire        sdram_rdy;
-wire        ioctl_wait = ~sdram_rdy;
+
+// The HPS file-transfer protocol only advances while ioctl_wait is low.  Hold
+// it during PSRAM calibration and while a CAS/CART PSRAM write is outstanding.
+// BASIC and SV-806 ROM downloads stay in block RAM and do not need the bridge.
+reg         psram_ioctl_wait = 1'b1;
+always @(posedge clk_sys) begin
+	if (!cal_ready) psram_ioctl_wait <= 1'b1;
+	else if (psram_ioctl_wait) begin
+		if (sdram_rdy && !ioctl_wr) psram_ioctl_wait <= 1'b0;
+	end else if (ioctl_download && ioctl_wr && (ioctl_isCAS || ioctl_isCART)) begin
+		psram_ioctl_wait <= 1'b1;
+	end
+end
+wire        ioctl_wait = ~cal_ready | psram_ioctl_wait;
 // ioctl index: [5:0] the OSD row, [7:6] which extension / bootN.rom.
 wire ioctl_isBASIC = ioctl_index == 8'h00;          // boot.rom, boot0.rom, Load ROM
 wire ioctl_isCART  = ioctl_index[5:0] == 6'd1;      // Cartridge (.bin 01h, .rom 41h)
@@ -271,7 +307,7 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(3)) hps_io
 
 /////////////////  RESET  /////////////////////////
 
-wire reset = RESET | status[0] | buttons[1] | (ioctl_download && ioctl_isROM) | status[18];
+wire reset = RESET | ~pll_locked | ~cal_ready | status[0] | buttons[1] | (ioctl_download && ioctl_isROM) | status[18];
 
 // Settings the machine runs with, taken from the OSD at every reset (osd-standard
 // rule 1). "Changes pending" while one of them differs from the OSD.
@@ -730,27 +766,59 @@ always @(posedge clk_sys) begin
  if (ioctl_download && ioctl_isCAS) tape_end <= ioctl_addr;
 end
 
-// Tape image in SDRAM (32 MB: no size limit in practice; the old 256 KB
-// block RAM buffer wrapped bigger tapes). Written by the CAS download
-// (ioctl_wait holds Main while the SDRAM is busy), read by the player.
-assign SDRAM_CLK = ~clk_sys;
-// The cartridge is copied there too, at 1000000h, for the megaROM pages.
+// Tape image in PSRAM1, cartridge image in PSRAM2 at 1000000h.  The old
+// 256 KB block RAM tape buffer wrapped bigger tapes; the 8 MiB device covers
+// practical CAS images.  psram_ioctl_wait holds Main while loader writes are
+// outstanding, and the tape player/megaROM prefetch share reads through
+// svi_sdram_arb below.
 wire        sdr_rd;
 wire [24:0] sdr_addr;
 wire  [7:0] sdr_dout;
 wire        sdram_dl = ioctl_download && (ioctl_isCAS || ioctl_isCART);
-sdram sdram
-(
-	.*,
-	.init(~pll_locked),
-	.clk(clk_sys),
 
-	.wtbt(0),
+psram_sdram_svi #(
+	.S(20),
+	.CAL_BASE(23'h200000),
+	.PWRUP_CYCLES(30000),
+	.RST_CYCLES(4000),
+	.MID_CYCLES(100)
+) psram_sdram
+(
+	.init(~pll_locked),
+
+	.clk(clk_ram),
+	.clk_ref(clk_sys),
+	.clk_cap(clk_cap),
+	.scanclk(CLK_50M),
+
+	.pll_phase_done(br_phase_done),
+	.pll_phase_en(br_phase_en),
+	.pll_updn(br_updn),
+	.pll_cntsel(br_cntsel),
+
+	.cal_done(cal_done),
+	.cal_fail(cal_fail),
+	.cal_busy(cal_busy),
+	.cal_status(cal_status),
+	.cal_ready(cal_ready),
+
+	.PSRAM_SCLK(PSRAM_SCLK),
+	.PSRAM_CE_N(PSRAM_CE_N),
+	.PSRAM_SIO_OUT(PSRAM_SIO_OUT),
+	.PSRAM_SIO_OE(PSRAM_SIO_OE),
+	.PSRAM_SIO_IN(PSRAM_SIO_IN),
+
+	.PSRAM2_SCLK(PSRAM2_SCLK),
+	.PSRAM2_CE_N(PSRAM2_CE_N),
+	.PSRAM2_SIO_OUT(PSRAM2_SIO_OUT),
+	.PSRAM2_SIO_OE(PSRAM2_SIO_OE),
+	.PSRAM2_SIO_IN(PSRAM2_SIO_IN),
+
 	.addr(sdram_dl ? (ioctl_isCART ? {1'b1, 4'd0, ioctl_addr[19:0]} : ioctl_addr) : sdr_addr),
-	.rd(sdr_rd),
-	.dout(sdr_dout),
 	.din(ioctl_dout),
+	.dout(sdr_dout),
 	.we(ioctl_wr && (ioctl_isCAS || (ioctl_isCART && ~|ioctl_addr[24:20]))),
+	.rd(sdr_rd),
 	.ready(sdram_rdy)
 );
 
