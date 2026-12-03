@@ -3,9 +3,6 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/t80sv/t80sv_all.sv
 set_global_assignment -name QIP_FILE rtl/Jt49/jt49.qip
 
 set_global_assignment -name QIP_FILE rtl/pll.qip
-set_global_assignment -name SYSTEMVERILOG_FILE rtl/psram.sv
-set_global_assignment -name SYSTEMVERILOG_FILE rtl/psram_cal3.sv
-set_global_assignment -name SYSTEMVERILOG_FILE rtl/psram_dps.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/psram_sdram_svi.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/YM2149.sv
 
